@@ -1,0 +1,140 @@
+name: Streeka NuGet packages
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &package-paths
+      - 'src/WebJobs.Extensions.OpenAI/**'
+      - 'src/Functions.Worker.Extensions.OpenAI/**'
+      - 'src/Directory.Build.*'
+      - 'tests/UnitTests/**'
+      - 'nuget.config'
+      - 'global.json'
+      - 'README.md'
+      - '.github/scripts/*nuget_release.py'
+      - '.github/workflows/publish-nuget.yml'
+  push:
+    branches: [main]
+    paths: *package-paths
+  workflow_dispatch:
+    inputs:
+      version_mode:
+        description: 'Automatic CI version, or the exact version declared in both projects'
+        type: choice
+        options: [automatic, declared]
+        default: automatic
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Check release tooling
+        run: python3 -m unittest discover -s .github/scripts -p 'test_nuget_release.py' -v
+      - name: Resolve matching package version
+        id: version
+        env:
+          VERSION_MODE: ${{ inputs.version_mode || 'automatic' }}
+        run: |
+          version=$(python3 .github/scripts/nuget_release.py version "$VERSION_MODE" "$GITHUB_RUN_NUMBER")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test extension
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet test tests/UnitTests/WebJobsOpenAIUnitTests.csproj \
+            --configuration Release --verbosity minimal \
+            -p:GeneratePackageOnBuild=false \
+            -p:RestoreSources=https://api.nuget.org/v3/index.json \
+            -p:Version="$PACKAGE_VERSION" -p:WebJobsVersion="$PACKAGE_VERSION"
+      - name: Build matching WebJobs and worker packages
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for project in \
+            src/WebJobs.Extensions.OpenAI/WebJobs.Extensions.OpenAI.csproj \
+            src/Functions.Worker.Extensions.OpenAI/Functions.Worker.Extensions.OpenAI.csproj; do
+            dotnet pack "$project" --configuration Release --output "$RUNNER_TEMP/packages" \
+              -p:GeneratePackageOnBuild=false \
+              -p:RestoreSources=https://api.nuget.org/v3/index.json \
+              -p:Version="$PACKAGE_VERSION" -p:WebJobsVersion="$PACKAGE_VERSION"
+          done
+          python3 .github/scripts/nuget_release.py verify "$RUNNER_TEMP/packages" "$PACKAGE_VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          path: ${{ runner.temp }}/packages/*.nupkg
+          if-no-files-found: error
+      - name: Record package version
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "### Built Streeka packages: $PACKAGE_VERSION"
+            echo "Commit: $GITHUB_SHA"
+            echo 'Publish runs only on main after this job succeeds.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    if: >-
+      github.repository == 'samsutherland/azure-functions-openai-extension' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-packages
+          path: packages
+      - name: Publish both packages to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_MODE: ${{ inputs.version_mode || 'automatic' }}
+          PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          push_options=(
+            --source https://nuget.pkg.github.com/samsutherland/index.json
+            --api-key "$GITHUB_TOKEN"
+          )
+          if [[ "$VERSION_MODE" == automatic ]]; then
+            # A rerun uses the same version/commit and can finish a partial publication.
+            push_options+=(--skip-duplicate)
+          fi
+          # Publish the host dependency before the worker that references it.
+          for package in \
+            "packages/Streeka.Azure.WebJobs.Extensions.OpenAI.$PACKAGE_VERSION.nupkg" \
+            "packages/Streeka.Azure.Functions.OpenAI.Extension.$PACKAGE_VERSION.nupkg"; do
+            dotnet nuget push "$package" "${push_options[@]}"
+          done
+      - name: Record published version
+        env:
+          PACKAGE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          {
+            echo "### Published both Streeka packages: $PACKAGE_VERSION"
+            echo 'Pin this exact version in StreekaAPI after publication succeeds.'
+          } >> "$GITHUB_STEP_SUMMARY"

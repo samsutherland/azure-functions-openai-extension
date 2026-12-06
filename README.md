@@ -10,6 +10,39 @@ https://nuget.pkg.github.com/samsutherland
 Package:
 Streeka.Azure.WebJobs.Extensions.OpenAI
 
+## Publishing the Streeka packages
+
+The [Streeka NuGet packages workflow](.github/workflows/publish-nuget.yml) tests and
+builds both `Streeka.Azure.WebJobs.Extensions.OpenAI` and
+`Streeka.Azure.Functions.OpenAI.Extension` on relevant pull requests. After changes
+reach `main`, it publishes both packages to the existing GitHub Packages feed.
+The worker's embedded WebJobs package version is set to the same release version.
+
+Each automatic release appends `.ci.<workflow-run-number>` to the version declared
+in the two projects, for example `0.19.0-alpha-streeka.12.ci.42`. No source version
+bump is needed for each merge. Rerunning the same workflow preserves the version
+and skips packages already uploaded, allowing a partial upload to finish. Keep
+the two project versions and the worker's `WebJobsVersion` aligned when changing
+the base version. The workflow summary records the exact version to pin in
+StreekaAPI; it does not update or deploy the API automatically.
+
+To publish an exact declared version (such as the SAMI fix's
+`0.19.0-alpha-streeka.12`), first merge that version's source changes, then run the
+workflow manually on `main` with `version_mode: declared`. Declared versions are
+immutable: an existing version fails publication instead of silently retaining
+an older build. If one upload succeeds and another fails, resolve the feed issue
+and publish the missing package from that run's `nuget-packages` artifact.
+
+Publishing uses the workflow's `GITHUB_TOKEN` with `packages: write`; no personal
+token secret is needed. For packages previously uploaded manually, grant this
+repository write access under each package's **Manage Actions access** settings
+if it does not already have it. Pull requests and manual runs on other branches
+only validate and build; they cannot publish. Both packages must be available
+before updating the API dependency.
+
+References: [GitHub's NuGet registry guidance](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-nuget-registry)
+and [dotnet pack](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-pack).
+
 
 
 # Azure Functions bindings for OpenAI's GPT engine
