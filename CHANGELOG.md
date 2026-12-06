@@ -9,6 +9,13 @@ Starting v0.13.0 for Microsoft.Azure.WebJobs.Extensions.OpenAI.Kusto, it will ma
 
 Starting v0.1.0 for Microsoft.Azure.WebJobs.Extensions.OpenAI.AzureAISearch, it will maintain its own [Changelog](./src/WebJobs.Extensions.OpenAI)
 
+## v0.19.0-alpha-streeka.12
+
+### Fixed
+
+- Serialize writes to each assistant across Azure workers with a renewable Table Storage lease and atomic ETag fencing, preventing overlapping turns from reusing message indices. Creation and instruction updates use the same lease; cancelled or failed turns release it without replaying skills.
+- Stop subsequent tools, automatic corrections, and model requests when conversation ownership is lost or a turn is cancelled. Preserve completed tool outcomes when the existing conversation-loop cutoff is reached.
+
 ## v0.19.0 - 2025/05/05
 
 ### Breaking

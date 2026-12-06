@@ -78,23 +78,25 @@ class DefaultAssistantService : IAssistantService
         TableClient tableClient = this.GetOrCreateTableClient(request.ChatStorageConnectionSetting, request.CollectionName);
 
         // Create the table if it doesn't exist
-        await tableClient.CreateIfNotExistsAsync();
+        await tableClient.CreateIfNotExistsAsync(cancellationToken);
+        await using AssistantConversationLease lease = await AssistantConversationLease.AcquireAsync(tableClient, request.Id, this.logger, cancellationToken);
+        cancellationToken = lease.CancellationToken;
 
         if (request.PreserveChatHistory)
         {
             InternalChatState? existingState = await this.LoadChatStateAsync(request.Id, tableClient, cancellationToken);
             if (existingState is not null && existingState.Metadata.Exists)
             {
-                await this.UpdateAssistantInstructionsAsync(request, existingState, tableClient, cancellationToken);
+                await this.UpdateAssistantInstructionsAsync(request, existingState, lease, cancellationToken);
                 return;
             }
         }
         else
         {
-            await this.DeleteAssistantStateAsync(request.Id, tableClient, cancellationToken);
+            await this.DeleteAssistantStateAsync(request.Id, tableClient, lease, cancellationToken);
         }
 
-        await this.CreateAssistantEntitiesAsync(request, tableClient, cancellationToken);
+        await this.CreateAssistantEntitiesAsync(request, lease, cancellationToken);
     }
 
     public async Task<AssistantState> GetStateAsync(AssistantQueryAttribute assistantQuery, CancellationToken cancellationToken)
@@ -144,11 +146,13 @@ class DefaultAssistantService : IAssistantService
     public async Task<AssistantState> PostMessageAsync(AssistantPostAttribute attribute, CancellationToken cancellationToken)
     {
         // Validate inputs and prepare for processing
-        DateTime timeFilter = DateTime.UtcNow;
         this.ValidateAttributes(attribute);
 
         this.logger.LogInformation("Posting message to assistant entity '{Id}'", attribute.Id);
         TableClient tableClient = this.GetOrCreateTableClient(attribute.ChatStorageConnectionSetting, attribute.CollectionName);
+
+        await using AssistantConversationLease lease = await AssistantConversationLease.AcquireAsync(tableClient, attribute.Id, this.logger, cancellationToken);
+        cancellationToken = lease.CancellationToken;
 
         // Load and validate chat state
         InternalChatState? chatState = await this.LoadChatStateAsync(attribute.Id, tableClient, cancellationToken);
@@ -159,6 +163,9 @@ class DefaultAssistantService : IAssistantService
 
         this.logger.LogInformation("[{Id}] Received message: {Text}", attribute.Id, attribute.UserMessage);
 
+        // Use the loaded history boundary rather than worker clocks to isolate this turn's replies.
+        int initialMessageCount = chatState.Messages.Count;
+
         // Process the conversation
         List<TableTransactionAction> batch = new();
         this.AddUserMessageToChat(attribute, chatState, batch);
@@ -167,14 +174,14 @@ class DefaultAssistantService : IAssistantService
 
         // Update state and persist changes
         this.UpdateAssistantState(chatState, batch);
-        await tableClient.SubmitTransactionAsync(batch, cancellationToken);
+        await lease.SubmitTransactionAsync(batch);
 
         // Return results
-        return this.CreateAssistantStateResponse(attribute.Id, chatState, timeFilter);
+        return this.CreateAssistantStateResponse(attribute.Id, chatState, initialMessageCount);
     }
 
     // Helper methods
-    async Task DeleteAssistantStateAsync(string assistantId, TableClient tableClient, CancellationToken cancellationToken)
+    async Task DeleteAssistantStateAsync(string assistantId, TableClient tableClient, AssistantConversationLease lease, CancellationToken cancellationToken)
     {
         AsyncPageable<TableEntity> queryResultsFilter = tableClient.QueryAsync<TableEntity>(
             filter: $"PartitionKey eq '{assistantId}'",
@@ -190,14 +197,19 @@ class DefaultAssistantService : IAssistantService
                     "Deleting {Count} record(s) for assistant '{Id}'.",
                     deleteBatch.Count,
                     assistantId);
-                await tableClient.SubmitTransactionAsync(deleteBatch, cancellationToken);
+                await lease.SubmitTransactionAsync(deleteBatch, release: false);
                 deleteBatch.Clear();
             }
         }
 
         await foreach (TableEntity entity in queryResultsFilter)
         {
-            if (deleteBatch.Count >= 100)
+            if (entity.RowKey == AssistantConversationLease.RowKey)
+            {
+                continue;
+            }
+
+            if (deleteBatch.Count >= 99)
             {
                 await DeleteBatch();
             }
@@ -211,7 +223,7 @@ class DefaultAssistantService : IAssistantService
         }
     }
 
-    async Task CreateAssistantEntitiesAsync(AssistantCreateRequest request, TableClient tableClient, CancellationToken cancellationToken)
+    async Task CreateAssistantEntitiesAsync(AssistantCreateRequest request, AssistantConversationLease lease, CancellationToken cancellationToken)
     {
         List<TableTransactionAction> batch = new();
 
@@ -231,13 +243,13 @@ class DefaultAssistantService : IAssistantService
 
         batch.Add(new TableTransactionAction(TableTransactionActionType.Add, assistantStateEntity));
 
-        await tableClient.SubmitTransactionAsync(batch, cancellationToken);
+        await lease.SubmitTransactionAsync(batch);
     }
 
     async Task UpdateAssistantInstructionsAsync(
         AssistantCreateRequest request,
         InternalChatState chatState,
-        TableClient tableClient,
+        AssistantConversationLease lease,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Instructions))
@@ -284,7 +296,7 @@ class DefaultAssistantService : IAssistantService
         chatState.Metadata.LastUpdatedAt = DateTime.UtcNow;
         batch.Add(new TableTransactionAction(TableTransactionActionType.UpdateMerge, chatState.Metadata));
 
-        await tableClient.SubmitTransactionAsync(batch, cancellationToken);
+        await lease.SubmitTransactionAsync(batch);
     }
     void ValidateAttributes(AssistantPostAttribute attribute)
     {
@@ -357,6 +369,13 @@ class DefaultAssistantService : IAssistantService
                 break;
             }
 
+            // Reserve one final reply, state update, and lease fence before running skills
+            // that may mutate external state. Reject oversized batches without replaying them.
+            if (batch.Count + functionCalls.Count + 3 > 100)
+            {
+                throw new InvalidOperationException("The assistant returned too many tool calls to persist this turn atomically.");
+            }
+
             // Process function calls
             await this.ProcessFunctionCalls(attribute.Id, functionCalls, chatState, batch, workflow, cancellationToken);
         }
@@ -380,6 +399,7 @@ class DefaultAssistantService : IAssistantService
         IReadOnlyList<ChatMessageTableEntity> trimmedMessages = this.TrimMessagesForContextBudget(attribute.Id, chatState.Messages);
         IEnumerable<ChatMessage> chatMessages = ToOpenAIChatRequestMessages(trimmedMessages);
 
+        cancellationToken.ThrowIfCancellationRequested();
         return await this.openAIClientFactory.GetChatClient(
             attribute.AIConnectionName,
             attribute.ChatModel).CompleteChatAsync(chatMessages, chatRequest, cancellationToken: cancellationToken);
@@ -756,7 +776,8 @@ class DefaultAssistantService : IAssistantService
                     assistantId,
                     call,
                     workflow,
-                    cancellationToken));
+                    cancellationToken),
+                cancellationToken);
 
         foreach (AssistantToolWorkflow.ToolExecution execution in executions)
         {
@@ -845,9 +866,11 @@ class DefaultAssistantService : IAssistantService
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // NOTE: In Consumption plans, calling a function from another function results in double-billing.
             // CONSIDER: Use a background thread to invoke the action to avoid double-billing.
             string? result = await this.skillInvoker.InvokeAsync(call, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
             this.logger.LogInformation(
                 "[{id}] Function={Name} completed failed={Failed} resultLength={ResultLength}",
@@ -857,6 +880,10 @@ class DefaultAssistantService : IAssistantService
                 result?.Length ?? 0);
 
             return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -883,10 +910,11 @@ class DefaultAssistantService : IAssistantService
         batch.Add(new TableTransactionAction(TableTransactionActionType.UpdateMerge, chatState.Metadata));
     }
 
-    AssistantState CreateAssistantStateResponse(string assistantId, InternalChatState chatState, DateTime timeFilter)
+    AssistantState CreateAssistantStateResponse(string assistantId, InternalChatState chatState, int initialMessageCount)
     {
         List<ChatMessageTableEntity> filteredChatMessages = chatState.Messages
-            .Where(msg => msg.CreatedAt > timeFilter && msg.Role == ChatMessageRole.Assistant.ToString())
+            .Skip(initialMessageCount)
+            .Where(msg => msg.Role == ChatMessageRole.Assistant.ToString())
             .ToList();
 
         this.logger.LogInformation(
