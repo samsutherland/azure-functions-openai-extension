@@ -15,12 +15,14 @@ internal sealed class AssistantToolWorkflow
 
     internal async Task<IReadOnlyList<ToolExecution>> ExecuteSequentialAsync(
         IReadOnlyList<ChatToolCall> calls,
-        Func<ChatToolCall, Task<string?>> invokeAsync)
+        Func<ChatToolCall, Task<string?>> invokeAsync,
+        CancellationToken cancellationToken = default)
     {
         var executions = new List<ToolExecution>(calls.Count);
         bool failedMutationInBatch = false;
         foreach (ChatToolCall call in calls)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string? result;
             ToolExecutionDisposition disposition;
             if (this.IsDuplicateFailedRequest(call))
@@ -36,6 +38,7 @@ internal sealed class AssistantToolWorkflow
             else
             {
                 result = await invokeAsync(call);
+                cancellationToken.ThrowIfCancellationRequested();
                 disposition = ToolExecutionDisposition.Invoked;
             }
 

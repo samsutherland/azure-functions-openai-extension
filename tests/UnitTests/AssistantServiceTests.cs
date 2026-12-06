@@ -39,6 +39,8 @@ public class DefaultAssistantServiceTests
         this.mockLogger = new Mock<ILogger<IAssistantService>>();
         this.mockTableServiceClient = new Mock<TableServiceClient>();
         this.mockTableClient = new Mock<TableClient>();
+        this.mockTableClient.Setup(client => client.AddEntityAsync(It.IsAny<TableEntity>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TableResponse(new ETag("\"lease\"")));
         this.mockOpenAIClientFactory = new Mock<OpenAIClientFactory>(
              this.mockConfiguration.Object,
              this.mockAzureComponentFactory.Object,
@@ -78,7 +80,8 @@ public class DefaultAssistantServiceTests
         this.mockTableClient.Setup(x => x.SubmitTransactionAsync(
                 It.IsAny<IEnumerable<TableTransactionAction>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         //// Arrange
         //Mock<IConfigurationSection> mockSection = CreateMockSection(
@@ -150,7 +153,8 @@ public class DefaultAssistantServiceTests
                 It.IsAny<CancellationToken>()))
             .Callback<IEnumerable<TableTransactionAction>, CancellationToken>((actions, _) =>
                 submittedActions.AddRange(actions))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         var assistantService = new DefaultAssistantService(
             this.mockOpenAIClientFactory.Object,
@@ -246,7 +250,8 @@ public class DefaultAssistantServiceTests
         this.mockTableClient.Setup(x => x.SubmitTransactionAsync(
                 It.IsAny<IEnumerable<TableTransactionAction>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         // Create the service under test
         var assistantService = new DefaultAssistantService(
@@ -328,7 +333,8 @@ public class DefaultAssistantServiceTests
         this.mockTableClient.Setup(x => x.SubmitTransactionAsync(
                 It.IsAny<IEnumerable<TableTransactionAction>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         var assistantService = new DefaultAssistantService(
             this.mockOpenAIClientFactory.Object,
@@ -349,7 +355,7 @@ public class DefaultAssistantServiceTests
         this.mockTableClient.Verify(x => x.SubmitTransactionAsync(
             It.Is<IEnumerable<TableTransactionAction>>(actions =>
                 actions.Any(a => a.ActionType == TableTransactionActionType.UpdateMerge) &&
-                actions.All(a => a.ActionType != TableTransactionActionType.Delete) &&
+                actions.All(a => a.Entity.RowKey == AssistantConversationLease.RowKey || a.ActionType != TableTransactionActionType.Delete) &&
                 actions.All(a => a.ActionType != TableTransactionActionType.Add)),
             It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -398,7 +404,8 @@ public class DefaultAssistantServiceTests
         this.mockTableClient.Setup(x => x.SubmitTransactionAsync(
                 It.IsAny<IEnumerable<TableTransactionAction>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         var assistantService = new DefaultAssistantService(
             this.mockOpenAIClientFactory.Object,
@@ -420,7 +427,7 @@ public class DefaultAssistantServiceTests
             It.Is<IEnumerable<TableTransactionAction>>(actions =>
                 actions.Any(a => a.ActionType == TableTransactionActionType.Add) &&
                 actions.Any(a => a.ActionType == TableTransactionActionType.UpdateMerge) &&
-                actions.All(a => a.ActionType != TableTransactionActionType.Delete)),
+                actions.All(a => a.Entity.RowKey == AssistantConversationLease.RowKey || a.ActionType != TableTransactionActionType.Delete)),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -485,7 +492,8 @@ public class DefaultAssistantServiceTests
                 It.IsAny<IEnumerable<TableTransactionAction>>(),
                 It.IsAny<CancellationToken>()))
             .Callback<IEnumerable<TableTransactionAction>, CancellationToken>((actions, _) => ApplyActions(actions))
-            .ReturnsAsync(Response.FromValue(new List<Response>() as IReadOnlyList<Response>, new Mock<Response>().Object));
+            .Returns((IEnumerable<TableTransactionAction> actions, CancellationToken _) => Task.FromResult(
+                Response.FromValue<IReadOnlyList<Response>>(actions.Select(_ => (Response)new TableResponse(new ETag("\"lease\""))).ToArray(), new Mock<Response>().Object)));
 
         // 1) Create a new assistant with a system message
         var initialCreate = new AssistantCreateRequest("testId", "Initial instructions")
