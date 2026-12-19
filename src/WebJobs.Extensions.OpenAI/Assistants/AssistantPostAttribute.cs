@@ -2,12 +2,14 @@
 // Licensed under the MIT License.
 
 using Microsoft.Azure.WebJobs.Description;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace Microsoft.Azure.WebJobs.Extensions.OpenAI.Assistants;
 
 [Binding]
 [AttributeUsage(AttributeTargets.Parameter)]
-public sealed class AssistantPostAttribute : AssistantBaseAttribute
+public sealed class AssistantPostAttribute : AssistantBaseAttribute, IAttributeInvokeDescriptor<AssistantPostAttribute>
 {
     /// <summary>
     /// Initializes a new instance of the <see cref="AssistantPostAttribute"/> class.
@@ -61,4 +63,28 @@ public sealed class AssistantPostAttribute : AssistantBaseAttribute
     /// </summary>
     [AutoResolve(ResolutionPolicyType = typeof(CallerAuthorizationContextResolutionPolicy))]
     public string? CallerAuthorizationContext { get; set; }
+
+    /// <summary>
+    /// The logged form of this binding. <see cref="CallerAuthorizationContext"/> carries sign-in
+    /// headers and is left out, so it never reaches function invocation logs.
+    /// </summary>
+    string IAttributeInvokeDescriptor<AssistantPostAttribute>.ToInvokeString()
+    {
+        JObject json = JObject.FromObject(this);
+        json.Remove(nameof(this.CallerAuthorizationContext));
+        json.Remove(nameof(this.TypeId));
+        return json.ToString(Formatting.None);
+    }
+
+    /// <summary>
+    /// Rebuilds the binding from its logged form. The caller context is not recoverable, so a
+    /// replayed turn with <see cref="CallerAuthorizationOperation"/> set is denied (fails closed).
+    /// </summary>
+    AssistantPostAttribute IAttributeInvokeDescriptor<AssistantPostAttribute>.FromInvokeString(string invokeString)
+    {
+        AssistantPostAttribute attribute = JsonConvert.DeserializeObject<AssistantPostAttribute>(invokeString)
+            ?? throw new ArgumentException("Invalid invoke string.", nameof(invokeString));
+        attribute.CallerAuthorizationContext = null;
+        return attribute;
+    }
 }

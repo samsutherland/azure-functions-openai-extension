@@ -27,6 +27,9 @@ class SkillInvocationContext
     // The arguments are passed as a JSON object in the form of {"paramName":paramValue}
     public BinaryData Arguments { get; }
 
+    // True for host-initiated calls whose input carries sign-in material and must not be logged.
+    public bool RedactInvokeString { get; set; }
+
     // The result of the function invocation, if any
     public object? Result { get; set; }
 }
@@ -158,7 +161,10 @@ public class AssistantSkillManager : IAssistantSkillInvoker
             throw new InvalidOperationException($"No skill registered with name '{call.FunctionName}'");
         }
 
-        SkillInvocationContext skillInvocationContext = new(call.FunctionArguments);
+        SkillInvocationContext skillInvocationContext = new(call.FunctionArguments)
+        {
+            RedactInvokeString = string.Equals(call.Id, AssistantCallerScope.AuthorizationCallId, StringComparison.Ordinal),
+        };
 
         // This call may throw if the Functions host is shutting down or if there is an internal error
         // in the Functions runtime. We don't currently try to handle these exceptions.

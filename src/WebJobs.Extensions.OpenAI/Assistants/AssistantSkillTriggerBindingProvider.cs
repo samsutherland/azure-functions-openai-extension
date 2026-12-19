@@ -14,6 +14,15 @@ namespace Microsoft.Azure.WebJobs.Extensions.OpenAI.Assistants;
 
 class AssistantSkillTriggerBindingProvider : ITriggerBindingProvider
 {
+    internal const string RedactedInvokeString = "[redacted: caller authorization input]";
+
+    /// <summary>
+    /// The string WebJobs logs for a skill invocation. Host-initiated caller-authorization
+    /// calls carry sign-in headers, so their input is never logged.
+    /// </summary>
+    internal static string? SkillInvokeString(object? value, bool redact) =>
+        redact ? RedactedInvokeString : value?.ToString();
+
     static readonly Task<ITriggerBinding?> NullTriggerBindingTask = Task.FromResult<ITriggerBinding?>(null);
 
     readonly INameResolver nameResolver;
@@ -133,7 +142,7 @@ class AssistantSkillTriggerBindingProvider : ITriggerBindingProvider
                 convertedValue = destinationType.IsValueType ? Activator.CreateInstance(destinationType) : null;
             }
 
-            SimpleValueProvider inputValueProvider = new(convertedValue, destinationType);
+            SimpleValueProvider inputValueProvider = new(convertedValue, destinationType, skillInvocationContext.RedactInvokeString);
 
             Dictionary<string, object?> bindingData = new(StringComparer.OrdinalIgnoreCase); // TODO: Cache
             TriggerData triggerData = new(inputValueProvider, bindingData);
@@ -156,9 +165,11 @@ class AssistantSkillTriggerBindingProvider : ITriggerBindingProvider
             readonly object? value;
             readonly Task<object?> valueAsTask;
             readonly Type valueType;
+            readonly bool redact;
 
-            public SimpleValueProvider(object? value, Type valueType)
+            public SimpleValueProvider(object? value, Type valueType, bool redact = false)
             {
+                this.redact = redact;
                 if (value is not null && !valueType.IsAssignableFrom(value.GetType()))
                 {
                     throw new ArgumentException($"Cannot convert {value} to {valueType.Name}.");
@@ -181,7 +192,7 @@ class AssistantSkillTriggerBindingProvider : ITriggerBindingProvider
 
             public string? ToInvokeString()
             {
-                return this.value?.ToString();
+                return SkillInvokeString(this.value, this.redact);
             }
         }
 

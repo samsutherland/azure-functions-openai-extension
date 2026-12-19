@@ -16,6 +16,9 @@ internal sealed class AssistantCallerScope
     internal const int SchemaVersion = 1;
     internal const string WrappedInputProperty = "input";
 
+    /// <summary>Tool-call id the host uses for the caller-authorization invocation.</summary>
+    internal const string AuthorizationCallId = "caller-authorization";
+
     static readonly string[] IdentityKeys = { "userId", "externalUserId" };
 
     AssistantCallerScope(string operation, int actorId, JObject overrides)

@@ -344,7 +344,7 @@ class DefaultAssistantService : IAssistantService
         try
         {
             result = await this.skillInvoker.InvokeAsync(
-                ChatToolCall.CreateFunctionToolCall("caller-authorization", operation, BinaryData.FromString(arguments)),
+                ChatToolCall.CreateFunctionToolCall(AssistantCallerScope.AuthorizationCallId, operation, BinaryData.FromString(arguments)),
                 cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
