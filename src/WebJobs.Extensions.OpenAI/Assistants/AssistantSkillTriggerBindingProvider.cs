@@ -253,7 +253,7 @@ internal static class AssistantSkillArgumentNormalizer
             : namedValue.ToString(Formatting.None);
     }
 
-    static string? NormalizeSerializedJson(string? value)
+    internal static string? NormalizeSerializedJson(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
