@@ -148,6 +148,19 @@ class DefaultAssistantService : IAssistantService
         // Validate inputs and prepare for processing
         this.ValidateAttributes(attribute);
 
+        // Authorize the caller before any lease, load, storage or model activity.
+        IAssistantSkillInvoker invoker = this.skillInvoker;
+        if (!string.IsNullOrEmpty(attribute.CallerAuthorizationOperation))
+        {
+            AssistantCallerScope? scope = await this.AuthorizeCallerAsync(attribute, cancellationToken);
+            if (scope is null)
+            {
+                return this.CreateUnauthorizedAssistantState(attribute.Id);
+            }
+
+            invoker = new CallerScopedSkillInvoker(this.skillInvoker, scope);
+        }
+
         this.logger.LogInformation("Posting message to assistant entity '{Id}'", attribute.Id);
         TableClient tableClient = this.GetOrCreateTableClient(attribute.ChatStorageConnectionSetting, attribute.CollectionName);
 
@@ -170,7 +183,7 @@ class DefaultAssistantService : IAssistantService
         List<TableTransactionAction> batch = new();
         this.AddUserMessageToChat(attribute, chatState, batch);
 
-        await this.ProcessConversationWithLLM(attribute, chatState, batch, cancellationToken);
+        await this.ProcessConversationWithLLM(attribute, invoker, chatState, batch, cancellationToken);
 
         // Update state and persist changes
         this.UpdateAssistantState(chatState, batch);
@@ -309,7 +322,60 @@ class DefaultAssistantService : IAssistantService
         {
             throw new ArgumentException("The assistant must have a user message", nameof(attribute));
         }
+
+        if (string.IsNullOrEmpty(attribute.CallerAuthorizationOperation) &&
+            !string.IsNullOrEmpty(attribute.CallerAuthorizationContext))
+        {
+            throw new ArgumentException(
+                "CallerAuthorizationContext requires CallerAuthorizationOperation.", nameof(attribute));
+        }
     }
+
+    async Task<AssistantCallerScope?> AuthorizeCallerAsync(AssistantPostAttribute attribute, CancellationToken cancellationToken)
+    {
+        string operation = attribute.CallerAuthorizationOperation!;
+        string arguments = JsonConvert.SerializeObject(new
+        {
+            assistantId = attribute.Id,
+            requestContext = attribute.CallerAuthorizationContext,
+        });
+
+        string? result;
+        try
+        {
+            result = await this.skillInvoker.InvokeAsync(
+                ChatToolCall.CreateFunctionToolCall("caller-authorization", operation, BinaryData.FromString(arguments)),
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // The request context carries credentials: log the failure type only.
+            this.logger.LogWarning(
+                "[{Id}] Caller authorization operation={Operation} failed with {ExceptionType}; denying the turn.",
+                attribute.Id,
+                operation,
+                ex.GetType().Name);
+            return null;
+        }
+
+        AssistantCallerScope? scope = AssistantCallerScope.Parse(result, operation);
+        if (scope is null)
+        {
+            this.logger.LogWarning(
+                "[{Id}] Caller authorization operation={Operation} did not grant access; denying the turn.",
+                attribute.Id,
+                operation);
+        }
+
+        return scope;
+    }
+
+    AssistantState CreateUnauthorizedAssistantState(string id) =>
+        new(id, false, default, default, 0, 0, Array.Empty<AssistantMessage>());
 
     AssistantState CreateNonExistentAssistantState(string id)
     {
@@ -331,11 +397,12 @@ class DefaultAssistantService : IAssistantService
 
     async Task ProcessConversationWithLLM(
         AssistantPostAttribute attribute,
+        IAssistantSkillInvoker invoker,
         InternalChatState chatState,
         List<TableTransactionAction> batch,
         CancellationToken cancellationToken)
     {
-        IList<ChatTool>? functions = this.skillInvoker.GetFunctionsDefinitions();
+        IList<ChatTool>? functions = invoker.GetFunctionsDefinitions();
         AssistantToolWorkflow workflow = new();
 
         // We loop if the model returns function calls. Otherwise, we break after receiving a response.
@@ -377,7 +444,7 @@ class DefaultAssistantService : IAssistantService
             }
 
             // Process function calls
-            await this.ProcessFunctionCalls(attribute.Id, functionCalls, chatState, batch, workflow, cancellationToken);
+            await this.ProcessFunctionCalls(attribute.Id, invoker, functionCalls, chatState, batch, workflow, cancellationToken);
         }
     }
 
@@ -758,6 +825,7 @@ class DefaultAssistantService : IAssistantService
 
     async Task ProcessFunctionCalls(
         string assistantId,
+        IAssistantSkillInvoker invoker,
         List<ChatToolCall> functionCalls,
         InternalChatState chatState,
         List<TableTransactionAction> batch,
@@ -774,6 +842,7 @@ class DefaultAssistantService : IAssistantService
                 functionCalls,
                 call => this.InvokeFunctionWithSafeCorrection(
                     assistantId,
+                    invoker,
                     call,
                     workflow,
                     cancellationToken),
@@ -808,6 +877,7 @@ class DefaultAssistantService : IAssistantService
 
     async Task<string?> InvokeFunctionWithSafeCorrection(
         string assistantId,
+        IAssistantSkillInvoker invoker,
         ChatToolCall call,
         AssistantToolWorkflow workflow,
         CancellationToken cancellationToken)
@@ -818,7 +888,7 @@ class DefaultAssistantService : IAssistantService
             call.FunctionName,
             AssistantToolWorkflow.Fingerprint(call));
 
-        string? functionResult = await this.InvokeFunctionWithErrorHandling(assistantId, call, cancellationToken);
+        string? functionResult = await this.InvokeFunctionWithErrorHandling(assistantId, invoker, call, cancellationToken);
         if (AssistantToolWorkflow.IsFailure(functionResult)
             && AssistantToolWorkflow.TryCreateSafeCorrection(call, functionResult, out ChatToolCall? correctedCall))
         {
@@ -828,7 +898,7 @@ class DefaultAssistantService : IAssistantService
                 call.FunctionName,
                 AssistantToolWorkflow.Fingerprint(call),
                 AssistantToolWorkflow.Fingerprint(correctedCall!));
-            functionResult = await this.InvokeFunctionWithErrorHandling(assistantId, correctedCall!, cancellationToken);
+            functionResult = await this.InvokeFunctionWithErrorHandling(assistantId, invoker, correctedCall!, cancellationToken);
             workflow.Record(correctedCall!, functionResult);
         }
 
@@ -861,6 +931,7 @@ class DefaultAssistantService : IAssistantService
 
     async Task<string?> InvokeFunctionWithErrorHandling(
         string assistantId,
+        IAssistantSkillInvoker invoker,
         ChatToolCall call,
         CancellationToken cancellationToken)
     {
@@ -869,7 +940,7 @@ class DefaultAssistantService : IAssistantService
             cancellationToken.ThrowIfCancellationRequested();
             // NOTE: In Consumption plans, calling a function from another function results in double-billing.
             // CONSIDER: Use a background thread to invoke the action to avoid double-billing.
-            string? result = await this.skillInvoker.InvokeAsync(call, cancellationToken);
+            string? result = await invoker.InvokeAsync(call, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
             this.logger.LogInformation(

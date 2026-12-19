@@ -67,6 +67,21 @@ public sealed class AssistantPostInputAttribute : InputBindingAttribute
     public string CollectionName { get; set; } = "ChatState";
 
     /// <summary>
+    /// Optional registered skill that authorizes the caller before the turn starts.
+    /// When set, it runs before the conversation is leased, loaded, stored or sent to
+    /// the model, and must return a version-1 grant naming the verified actor; anything
+    /// else ends the turn with no side effects. The skill is never offered to the model,
+    /// and every tool call in the turn has its identity arguments replaced by the actor.
+    /// </summary>
+    public string? CallerAuthorizationOperation { get; set; }
+
+    /// <summary>
+    /// Server-bound request context passed to <see cref="CallerAuthorizationOperation"/>,
+    /// typically <c>{headers}</c>; the host projects only the sign-in headers from it.
+    /// </summary>
+    public string? CallerAuthorizationContext { get; set; }
+
+    /// <summary>
     /// Gets or sets the sampling temperature to use, between 0 and 2. Higher values like 0.8 will make the output
     /// more random, while lower values like 0.2 will make it more focused and deterministic.
     /// </summary>

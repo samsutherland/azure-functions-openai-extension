@@ -14,6 +14,7 @@ using Microsoft.Extensions.Azure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Moq;
+using Newtonsoft.Json.Linq;
 using OpenAI.Chat;
 using Xunit;
 
@@ -958,6 +959,155 @@ public class DefaultAssistantServiceTests
         }
 
         return result;
+    }
+
+    const string CallerOperation = "AuthorizeAssistantCallerSkill";
+    const string CallerContext = """{"x-ms-client-principal":"principal-a","authorization":null}""";
+
+    AssistantPostAttribute CallerAttribute(string assistantId) => new(assistantId, "Hello")
+    {
+        CollectionName = "ChatState",
+        ChatStorageConnectionSetting = "AzureWebJobsStorage",
+        CallerAuthorizationOperation = CallerOperation,
+        CallerAuthorizationContext = CallerContext,
+    };
+
+    DefaultAssistantService ServiceWithTableClient()
+    {
+        var assistantService = new DefaultAssistantService(
+            this.mockOpenAIClientFactory.Object,
+            this.mockAzureComponentFactory.Object,
+            this.mockConfiguration.Object,
+            this.mockSkillInvoker.Object,
+            this.mockLoggerFactory.Object);
+        typeof(DefaultAssistantService).GetField("tableClient",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(assistantService, this.mockTableClient.Object);
+        return assistantService;
+    }
+
+    void SetupNonExistentAssistantQuery(string assistantId)
+    {
+        this.mockTableClient.Setup(x => x.QueryAsync<TableEntity>(
+                It.Is<string>(s => s == $"PartitionKey eq '{assistantId}'"),
+                null,
+                null,
+                It.IsAny<CancellationToken>()))
+            .Returns(MockAsyncPageable<TableEntity>.Create(new List<TableEntity>()));
+    }
+
+    void AssertNoConversationSideEffects()
+    {
+        Assert.Empty(this.mockTableClient.Invocations);
+        Assert.Empty(this.mockTableServiceClient.Invocations);
+        Assert.Empty(this.mockOpenAIClientFactory.Invocations);
+        this.mockSkillInvoker.Verify(x => x.GetFunctionsDefinitions(), Times.Never);
+        this.mockSkillInvoker.Verify(
+            x => x.InvokeAsync(It.Is<ChatToolCall>(c => c.FunctionName != CallerOperation), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task PostMessage_AuthDenied_ReturnsEmptyStateWithoutSideEffects()
+    {
+        ChatToolCall? authCall = null;
+        this.mockSkillInvoker
+            .Setup(x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()))
+            .Callback<ChatToolCall, CancellationToken>((call, _) => authCall = call)
+            .ReturnsAsync("""{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":false,"actorId":0}""");
+
+        AssistantState result = await this.ServiceWithTableClient()
+            .PostMessageAsync(this.CallerAttribute("asst-b"), CancellationToken.None);
+
+        Assert.Equal("asst-b", result.Id);
+        Assert.False(result.Exists);
+        Assert.Empty(result.RecentMessages);
+        Assert.NotNull(authCall);
+        Assert.Equal(CallerOperation, authCall!.FunctionName);
+        JObject args = JObject.Parse(authCall.FunctionArguments.ToString());
+        Assert.Equal("asst-b", args["assistantId"]!.Value<string>());
+        Assert.Equal(CallerContext, args["requestContext"]!.Value<string>());
+        Assert.Equal(2, args.Count);
+        this.AssertNoConversationSideEffects();
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData(null)]
+    [InlineData("""{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":true,"actorId":7,"toolArgumentOverrides":{"userId":8}}""")]
+    public async Task PostMessage_InvalidAuthResult_DeniesWithoutSideEffects(string? authResult)
+    {
+        this.mockSkillInvoker
+            .Setup(x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(authResult);
+
+        AssistantState result = await this.ServiceWithTableClient()
+            .PostMessageAsync(this.CallerAttribute("asst-b"), CancellationToken.None);
+
+        Assert.False(result.Exists);
+        this.AssertNoConversationSideEffects();
+    }
+
+    [Fact]
+    public async Task PostMessage_AuthSkillThrows_DeniesWithoutSideEffects()
+    {
+        this.mockSkillInvoker
+            .Setup(x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("skill failed"));
+
+        AssistantState result = await this.ServiceWithTableClient()
+            .PostMessageAsync(this.CallerAttribute("asst-b"), CancellationToken.None);
+
+        Assert.False(result.Exists);
+        this.AssertNoConversationSideEffects();
+    }
+
+    [Fact]
+    public async Task PostMessage_AuthAllowed_ProceedsToLoad()
+    {
+        this.SetupNonExistentAssistantQuery("asst-a");
+        this.mockSkillInvoker
+            .Setup(x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync("""{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":true,"actorId":7,"toolArgumentOverrides":{"userId":7,"externalUserId":"ext-a"}}""");
+
+        AssistantState result = await this.ServiceWithTableClient()
+            .PostMessageAsync(this.CallerAttribute("asst-a"), CancellationToken.None);
+
+        Assert.False(result.Exists);
+        this.mockTableClient.Verify(x => x.QueryAsync<TableEntity>(
+            It.Is<string>(s => s == "PartitionKey eq 'asst-a'"), null, null, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task PostMessage_NoAuthOperation_DoesNotInvokeAuthorization()
+    {
+        this.SetupNonExistentAssistantQuery("asst-a");
+        var attribute = new AssistantPostAttribute("asst-a", "Hello")
+        {
+            CollectionName = "ChatState",
+            ChatStorageConnectionSetting = "AzureWebJobsStorage",
+        };
+
+        AssistantState result = await this.ServiceWithTableClient().PostMessageAsync(attribute, CancellationToken.None);
+
+        Assert.False(result.Exists);
+        this.mockSkillInvoker.Verify(
+            x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task PostMessage_AuthContextConfiguredWithoutOperation_Throws()
+    {
+        var attribute = new AssistantPostAttribute("asst-a", "Hello")
+        {
+            CollectionName = "ChatState",
+            ChatStorageConnectionSetting = "AzureWebJobsStorage",
+            CallerAuthorizationContext = CallerContext,
+        };
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            this.ServiceWithTableClient().PostMessageAsync(attribute, CancellationToken.None));
+        Assert.Empty(this.mockTableClient.Invocations);
     }
 }
 
