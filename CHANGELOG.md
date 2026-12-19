@@ -15,6 +15,7 @@ Starting v0.1.0 for Microsoft.Azure.WebJobs.Extensions.OpenAI.AzureAISearch, it 
 
 - `AssistantPost` gains optional `CallerAuthorizationOperation` and `CallerAuthorizationContext`. When set, the host invokes the named skill with the assistant id and the projected sign-in headers (`x-ms-client-principal`, `authorization` only) before the conversation is leased, loaded, stored or sent to the model. Anything other than a version-1 grant naming a verified actor ends the turn with no model, tool or storage activity.
 - For an authorized turn, the authorization skill is hidden from and refused to the model, unparseable tool arguments are refused, and `userId` / `externalUserId` are replaced with the verified actor at the top level and inside a wrapped `input`.
+- The caller context is left out of the `AssistantPost` binding's invoke string, and the host's authorization skill call is logged with a redaction marker instead of its input, so sign-in headers do not reach function invocation logs.
 
 ## v0.19.0-alpha-streeka.12
 
