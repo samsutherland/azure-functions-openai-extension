@@ -45,7 +45,16 @@ internal sealed class AssistantCallerScope
         JObject result;
         try
         {
-            if (JToken.Parse(json!) is not JObject parsed)
+            JToken token = JToken.Parse(json!);
+
+            // The skill manager serializes skill return values, so a skill that returns
+            // JSON text arrives as a JSON string literal. Unwrap exactly one level.
+            if (token is JValue { Type: JTokenType.String } text)
+            {
+                token = JToken.Parse(text.Value<string>() ?? string.Empty);
+            }
+
+            if (token is not JObject parsed)
             {
                 return null;
             }

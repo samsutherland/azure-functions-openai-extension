@@ -1068,7 +1068,9 @@ public class DefaultAssistantServiceTests
         this.SetupNonExistentAssistantQuery("asst-a");
         this.mockSkillInvoker
             .Setup(x => x.InvokeAsync(It.IsAny<ChatToolCall>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync("""{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":true,"actorId":7,"toolArgumentOverrides":{"userId":7,"externalUserId":"ext-a"}}""");
+            // Shape returned by AssistantSkillManager for a string-returning skill.
+            .ReturnsAsync(Newtonsoft.Json.JsonConvert.SerializeObject(
+                """{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":true,"actorId":7,"toolArgumentOverrides":{"userId":7,"externalUserId":"ext-a"}}"""));
 
         AssistantState result = await this.ServiceWithTableClient()
             .PostMessageAsync(this.CallerAttribute("asst-a"), CancellationToken.None);

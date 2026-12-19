@@ -30,6 +30,29 @@ public class AssistantCallerScopeTests
         Assert.Equal("ext-a", scope.Overrides["externalUserId"]!.Value<string>());
     }
 
+    [Fact]
+    public void Parse_AcceptsGrantSerializedBySkillManager()
+    {
+        // AssistantSkillManager returns JsonConvert.SerializeObject(result); a skill that
+        // returns a JSON string therefore arrives as a JSON string literal.
+        string managerOutput = Newtonsoft.Json.JsonConvert.SerializeObject(ValidContract);
+
+        AssistantCallerScope? scope = AssistantCallerScope.Parse(managerOutput, Operation);
+
+        Assert.NotNull(scope);
+        Assert.Equal(7, scope!.ActorId);
+    }
+
+    [Fact]
+    public void Parse_RejectsDoublyWrappedOrNonObjectString()
+    {
+        string twice = Newtonsoft.Json.JsonConvert.SerializeObject(Newtonsoft.Json.JsonConvert.SerializeObject(ValidContract));
+
+        Assert.Null(AssistantCallerScope.Parse(twice, Operation));
+        Assert.Null(AssistantCallerScope.Parse("\"not json\"", Operation));
+        Assert.Null(AssistantCallerScope.Parse("\"[1]\"", Operation));
+    }
+
     [Theory]
     [InlineData("""{"schemaVersion":1,"operation":"AuthorizeAssistantCallerSkill","authorized":false,"actorId":7,"toolArgumentOverrides":{"userId":7}}""")]
     [InlineData("""{"schemaVersion":2,"operation":"AuthorizeAssistantCallerSkill","authorized":true,"actorId":7,"toolArgumentOverrides":{"userId":7}}""")]
